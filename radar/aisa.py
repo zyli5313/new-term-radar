@@ -80,12 +80,22 @@ def _no_key() -> str:
     raise AisaError("no AIsa key: set AISA_API_KEY, or log in with the AIsa CLI (`aisa login`)")
 
 
-def _post(url: str, body: dict, timeout: int) -> dict:
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers={
-        "Content-Type": "application/json", "Authorization": f"Bearer {key()}",
-        "User-Agent": UA, "x-aisa-source": "new-term-radar"})
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise AisaError("model endpoint redirect refused: the key stays where RADAR_LLM_BASE_URL points")
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirect())
+
+
+def _post(url: str, body: dict, timeout: int, token: str | None = None, own_model: bool = False) -> dict:
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token or key()}", "User-Agent": UA}
+    if not own_model:
+        headers["x-aisa-source"] = "new-term-radar"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
+        opener = _NO_REDIRECT.open if own_model else urllib.request.urlopen
+        with opener(req, timeout=timeout) as res:
             return json.load(res)
     except urllib.error.HTTPError as exc:
         raise AisaError(f"HTTP {exc.code}: {' '.join(exc.read().decode('utf-8', 'replace').split())[:200]}",
@@ -146,9 +156,34 @@ def call_all(calls: list[dict]) -> tuple[dict[str, dict], int]:
     return out, cost
 
 
+def llm_endpoint() -> str:
+    """The chat URL of the model endpoint of your own (RADAR_LLM_BASE_URL), or "" for AIsa's chat.
+    A base with or without a trailing slash, or the full .../chat/completions URL, all work;
+    no path segment such as /v1 is added or dropped."""
+    base = os.environ.get("RADAR_LLM_BASE_URL", "").strip().rstrip("/")
+    if not base:
+        return ""
+    return base if base.endswith("/chat/completions") else base + "/chat/completions"
+
+
 def chat(model: str, system: str, user: str, max_tokens: int = 1500) -> str:
-    body = _post(CHAT, {"model": model, "temperature": 0, "max_tokens": max_tokens, "messages": [
-        {"role": "system", "content": system}, {"role": "user", "content": user}]}, CHAT_TIMEOUT)
+    """One chat completion. With RADAR_LLM_BASE_URL set, it goes to that OpenAI-compatible
+    endpoint with RADAR_LLM_API_KEY, and RADAR_LLM_MODEL (when set) replaces the model; the
+    AIsa key is never sent there. Without it, AIsa's chat as before."""
+    url, token, own = CHAT, None, False
+    if llm_endpoint():
+        url, own = llm_endpoint(), True
+        token = os.environ.get("RADAR_LLM_API_KEY", "").strip()
+        if not token:
+            raise AisaError("RADAR_LLM_BASE_URL is set without RADAR_LLM_API_KEY")
+        model = os.environ.get("RADAR_LLM_MODEL", "").strip() or model
+    payload = {"model": model, "temperature": 0, "max_tokens": max_tokens, "messages": [
+        {"role": "system", "content": system}, {"role": "user", "content": user}]}
+    if own and "api.deepseek.com" in url:
+        # DeepSeek thinks by default, and the reasoning counts against max_tokens: a full
+        # 25-term judge chunk spent all 1500 on reasoning and returned no answer (2026-12-27).
+        payload["thinking"] = {"type": "disabled"}
+    body = _post(url, payload, CHAT_TIMEOUT, token=token, own_model=own)
     try:
         return body["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError) as exc:
